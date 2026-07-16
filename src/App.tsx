@@ -20,7 +20,8 @@ import {
   X,
   File,
   Plus,
-  ClipboardPlus
+  ClipboardPlus,
+  Link
 } from 'lucide-react';
 
 interface SharedFile {
@@ -993,13 +994,26 @@ export default function App() {
                         <div className="flex items-center justify-between px-4 py-2.5 border-t border-gray-100 shrink-0 text-[10px] text-gray-400 font-mono">
                           <span>{new Date(file.uploadedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
                           {file.status !== 'syncing' && (
-                            <button
-                              onClick={(e) => handleFileDelete(file.id, e)}
-                              className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all cursor-pointer"
-                              title="Delete file"
-                            >
-                              <Trash2 size={13} />
-                            </button>
+                            <div className="flex items-center gap-1">
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const url = `${window.location.origin}/api/files/${roomId}/${file.id}`;
+                                  navigator.clipboard.writeText(url).then(() => showToast('Download link copied!'));
+                                }}
+                                className="p-1.5 text-gray-400 hover:text-blue-500 hover:bg-blue-50 rounded-lg transition-all cursor-pointer"
+                                title="Copy download link"
+                              >
+                                <Link size={13} />
+                              </button>
+                              <button
+                                onClick={(e) => handleFileDelete(file.id, e)}
+                                className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all cursor-pointer"
+                                title="Delete file"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
                           )}
                         </div>
                       </div>
