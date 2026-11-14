@@ -24,10 +24,16 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.0.0",
+    "@csstools/postcss-cascade-layers": "^6.0.2",
+    "@csstools/postcss-is-pseudo-class": "^6.0.3",
     "@types/node": "^22.14.0",
+    "@vitejs/plugin-legacy": "^6.1.1",
     "autoprefixer": "^10.4.21",
     "concurrently": "^10.0.3",
+    "lightningcss": "^1.33.0",
+    "postcss": "^8.5.33",
     "tailwindcss": "^4.1.14",
+    "terser": "^5.51.2",
     "typescript": "~5.8.2",
     "vite": "^6.2.3",
     "wrangler": "^4.0.0"

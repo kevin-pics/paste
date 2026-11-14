@@ -61,6 +61,38 @@ export default function App() {
   const dragCounter = useRef(0);
   const clipsRef = useRef<TextClip[]>([]);
 
+  const copyText = async (value: string) => {
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(value);
+        return true;
+      } catch {
+        // Fall through to the legacy path.
+      }
+    }
+    // Old TV WebViews lack the async Clipboard API.
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    const textarea = document.createElement('textarea');
+    textarea.value = value;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '0';
+    textarea.style.left = '0';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    document.body.removeChild(textarea);
+    // Keep D-pad focus on the card that triggered the copy.
+    if (previouslyFocused && previouslyFocused.focus) previouslyFocused.focus();
+    return ok;
+  };
+
   const showToast = (msg: string) => {
     setToastMessage(msg);
     const id = setTimeout(() => {
@@ -633,6 +665,31 @@ export default function App() {
     }
   };
 
+  const copyClip = async (clip: TextClip) => {
+    if (clip.status === 'syncing') return;
+    const ok = await copyText(clip.content.trim());
+    showToast(ok ? 'Text copied to clipboard!' : 'Cannot access clipboard');
+  };
+
+  const downloadFile = (file: SharedFile) => {
+    if (file.status === 'syncing') return;
+    const link = document.createElement('a');
+    link.href = `/api/files/${roomId}/${file.id}`;
+    link.setAttribute('download', file.name);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  // Lets TV remotes (D-pad + OK) activate focusable cards.
+  const activateOnEnter = (action: () => void) => (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === 'Enter' || e.key === ' ' || e.keyCode === 13 || e.keyCode === 23) {
+      e.preventDefault();
+      action();
+    }
+  };
+
   const formatFileSize = (bytes: number) => {
     if (bytes === 0) return '0 B';
     const k = 1024;
@@ -651,7 +708,7 @@ export default function App() {
             href={part}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-blue-600 hover:underline break-all relative z-10 cursor-pointer inline m-0 p-0 border-0 outline-none hover:text-blue-700 font-semibold"
+            className="text-blue-600 hover:underline break-all relative z-10 cursor-pointer inline m-0 p-0 border-0 hover:text-blue-700 font-semibold"
             onClick={(e) => {
               e.stopPropagation();
             }}
@@ -878,11 +935,10 @@ export default function App() {
                     return (
                       <div
                         key={`text_${clip.clientKey || clip.id}`}
-                        onClick={() => {
-                          if (clip.status === 'syncing') return;
-                          navigator.clipboard.writeText(clip.content.trim());
-                          showToast('Text copied to clipboard!');
-                        }}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => copyClip(clip)}
+                        onKeyDown={activateOnEnter(() => copyClip(clip))}
                         className={`border rounded-2xl overflow-hidden transition-all duration-200 relative flex flex-col justify-between group h-56 ${
                           clip.status === 'syncing' 
                             ? 'border-gray-200 cursor-not-allowed opacity-75' 
@@ -908,7 +964,7 @@ export default function App() {
                               Synced
                             </span>
                             <span className={`absolute right-0 transition-opacity duration-300 flex items-center gap-1 font-semibold text-gray-500 whitespace-nowrap ${
-                              !clip.status ? 'opacity-0 group-hover:opacity-100' : 'opacity-0 pointer-events-none'
+                              !clip.status ? 'opacity-0 group-hover:opacity-100 group-focus:opacity-100' : 'opacity-0 pointer-events-none'
                             }`}>
                               <Copy size={12} />
                               Click to copy
@@ -939,15 +995,10 @@ export default function App() {
                     return (
                       <div
                         key={`file_${file.clientKey || file.id}`}
-                        onClick={() => {
-                          if (file.status === 'syncing') return;
-                          const link = document.createElement('a');
-                          link.href = `/api/files/${roomId}/${file.id}`;
-                          link.setAttribute('download', file.name);
-                          document.body.appendChild(link);
-                          link.click();
-                          document.body.removeChild(link);
-                        }}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => downloadFile(file)}
+                        onKeyDown={activateOnEnter(() => downloadFile(file))}
                         className={`border rounded-2xl overflow-hidden transition-all duration-200 relative flex flex-col justify-between group h-56 ${
                           file.status === 'syncing' 
                             ? 'border-gray-200 cursor-not-allowed opacity-75' 
@@ -973,7 +1024,7 @@ export default function App() {
                               Synced
                             </span>
                             <span className={`absolute right-0 transition-opacity duration-300 flex items-center gap-1 font-semibold text-indigo-600 whitespace-nowrap ${
-                              !file.status ? 'opacity-0 group-hover:opacity-100' : 'opacity-0 pointer-events-none'
+                              !file.status ? 'opacity-0 group-hover:opacity-100 group-focus:opacity-100' : 'opacity-0 pointer-events-none'
                             }`}>
                               <Download size={12} />
                               Click to download
@@ -999,7 +1050,7 @@ export default function App() {
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   const url = `${window.location.origin}/api/files/${roomId}/${file.id}`;
-                                  navigator.clipboard.writeText(url).then(() => showToast('Download link copied!'));
+                                  copyText(url).then(ok => showToast(ok ? 'Download link copied!' : 'Cannot access clipboard'));
                                 }}
                                 className="p-1.5 text-gray-400 hover:text-blue-500 hover:bg-blue-50 rounded-lg transition-all cursor-pointer"
                                 title="Copy download link"
@@ -1058,49 +1109,51 @@ export default function App() {
               onClick={() => setIsAddTextOpen(false)}
               className="fixed inset-0 bg-black/40 z-50 backdrop-blur-[1px]"
             />
-            {/* Modal Dialog */}
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95, y: 20 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-white w-[calc(100%-2rem)] max-w-lg rounded-2xl shadow-2xl border border-gray-100 p-6 z-50 flex flex-col space-y-4"
-            >
-              <div className="flex items-center justify-between">
-                <h3 className="text-base font-bold text-gray-900">Add Text Clip</h3>
-                <button
-                  onClick={() => setIsAddTextOpen(false)}
-                  className="p-1.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors cursor-pointer"
-                >
-                  <X size={16} />
-                </button>
-              </div>
-
-              <form onSubmit={handleAddTextSubmit} className="flex flex-col space-y-4">
-                <textarea
-                  value={manualText}
-                  onChange={(e) => setManualText(e.target.value)}
-                  placeholder="Paste or type your text clip content here..."
-                  className="w-full h-48 p-4 bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 text-sm leading-relaxed"
-                  autoFocus
-                  required
-                />
-                <div className="flex justify-end gap-2">
+            {/* Modal Dialog: flex-centered because old WebViews lack the CSS translate property */}
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 pointer-events-none">
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95, y: 20 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.95, y: 20 }}
+                className="pointer-events-auto bg-white w-full max-w-lg rounded-2xl shadow-2xl border border-gray-100 p-6 flex flex-col space-y-4"
+              >
+                <div className="flex items-center justify-between">
+                  <h3 className="text-base font-bold text-gray-900">Add Text Clip</h3>
                   <button
-                    type="button"
                     onClick={() => setIsAddTextOpen(false)}
-                    className="px-4 py-2 border border-gray-200 hover:bg-gray-50 text-gray-600 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+                    className="p-1.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors cursor-pointer"
                   >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-colors cursor-pointer"
-                  >
-                    Add Clip
+                    <X size={16} />
                   </button>
                 </div>
-              </form>
-            </motion.div>
+
+                <form onSubmit={handleAddTextSubmit} className="flex flex-col space-y-4">
+                  <textarea
+                    value={manualText}
+                    onChange={(e) => setManualText(e.target.value)}
+                    placeholder="Paste or type your text clip content here..."
+                    className="w-full h-48 p-4 bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 text-sm leading-relaxed"
+                    autoFocus
+                    required
+                  />
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsAddTextOpen(false)}
+                      className="px-4 py-2 border border-gray-200 hover:bg-gray-50 text-gray-600 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-colors cursor-pointer"
+                    >
+                      Add Clip
+                    </button>
+                  </div>
+                </form>
+              </motion.div>
+            </div>
           </>
         )}
       </AnimatePresence>
@@ -1117,43 +1170,45 @@ export default function App() {
               onClick={() => setIsClearConfirmOpen(false)}
               className="fixed inset-0 bg-black/40 z-50 backdrop-blur-[1px]"
             />
-            {/* Modal Dialog */}
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95, y: 20 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-white w-[calc(100%-2rem)] max-w-sm rounded-2xl shadow-2xl border border-gray-100 p-6 z-50 flex flex-col space-y-4"
-            >
-              <div className="flex items-center justify-between">
-                <h3 className="text-base font-bold text-gray-900">Clear All Items?</h3>
-                <button
-                  onClick={() => setIsClearConfirmOpen(false)}
-                  className="p-1.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors cursor-pointer"
-                >
-                  <X size={16} />
-                </button>
-              </div>
+            {/* Modal Dialog: flex-centered because old WebViews lack the CSS translate property */}
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 pointer-events-none">
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95, y: 20 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.95, y: 20 }}
+                className="pointer-events-auto bg-white w-full max-w-sm rounded-2xl shadow-2xl border border-gray-100 p-6 flex flex-col space-y-4"
+              >
+                <div className="flex items-center justify-between">
+                  <h3 className="text-base font-bold text-gray-900">Clear All Items?</h3>
+                  <button
+                    onClick={() => setIsClearConfirmOpen(false)}
+                    className="p-1.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors cursor-pointer"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
 
-              <p className="text-sm text-gray-500 leading-relaxed">
-                Are you sure you want to permanently delete all text cards and files in this room? This action cannot be undone.
-              </p>
+                <p className="text-sm text-gray-500 leading-relaxed">
+                  Are you sure you want to permanently delete all text cards and files in this room? This action cannot be undone.
+                </p>
 
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setIsClearConfirmOpen(false)}
-                  className="px-4 py-2 border border-gray-200 hover:bg-gray-50 text-gray-600 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  onClick={handleClearAll}
-                  className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-colors cursor-pointer"
-                >
-                  Clear All
-                </button>
-              </div>
-            </motion.div>
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsClearConfirmOpen(false)}
+                    className="px-4 py-2 border border-gray-200 hover:bg-gray-50 text-gray-600 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={handleClearAll}
+                    className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-colors cursor-pointer"
+                  >
+                    Clear All
+                  </button>
+                </div>
+              </motion.div>
+            </div>
           </>
         )}
       </AnimatePresence>

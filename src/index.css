@@ -5,3 +5,16 @@
   --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
+
+@layer base {
+  /* Visible focus ring for TV remote (D-pad) navigation. */
+  :focus {
+    outline: 3px solid var(--color-blue-500);
+    outline-offset: 2px;
+  }
+
+  /* Browsers without :focus-visible drop this rule and keep the ring, which TV needs. */
+  :focus:not(:focus-visible) {
+    outline: none;
+  }
+}
