@@ -37,6 +37,9 @@ interface SharedFile {
 }
 
 const THUMB_MAX_SIZE = 200;
+const POLL_INTERVAL_MS = 5000;
+const ACTIVITY_TIMEOUT_MS = 60000;
+const FETCH_TIMEOUT_MS = 15000;
 
 // Resolves null for non-images or formats the browser can't decode (e.g. HEIC outside Safari).
 const createThumbnail = (file: File): Promise<Blob | null> => {
@@ -101,14 +104,10 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragCounter = useRef(0);
   const clipsRef = useRef<TextClip[]>([]);
-  const refreshClipsRef = useRef<() => void>(() => {});
-  const refreshFilesRef = useRef<() => void>(() => {});
+  const refreshItemsRef = useRef<() => void>(() => {});
   const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(() => new Set());
 
-  const refreshAll = () => {
-    refreshClipsRef.current();
-    refreshFilesRef.current();
-  };
+  const refreshAll = () => refreshItemsRef.current();
 
   const copyText = async (value: string) => {
     if (navigator.clipboard && window.isSecureContext) {
@@ -173,111 +172,102 @@ export default function App() {
     clipsRef.current = clips;
   }, [clips]);
 
-  // Clips Sync Logic
+  // Merges server data while keeping optimistic items that haven't been confirmed yet.
+  const mergeServerItems = <T extends { id: string; status?: 'syncing' | 'synced'; clientKey?: string }>(prev: T[], server: T[]): T[] => {
+    const syncingItems = prev.filter(item => item.status === 'syncing' || (item.id && item.id.toString().startsWith('temp_')));
+    const updatedServerItems = server.map(next => {
+      const existing = prev.find(old => old.id === next.id);
+      return existing ? { ...next, clientKey: existing.clientKey, status: existing.status } : next;
+    });
+    const filteredSyncing = syncingItems.filter(s => !updatedServerItems.some(u => u.id === s.id));
+    return [...filteredSyncing, ...updatedServerItems];
+  };
+
+  // Items Sync Logic
   useEffect(() => {
     let isCurrent = true;
+    let inFlight = false;
     setClipsLoaded(false);
-    const fetchClips = async () => {
+    setFilesLoaded(false);
+    const fetchItems = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      // A request that never settles would otherwise block every later refresh.
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeout = setTimeout(() => controller?.abort(), FETCH_TIMEOUT_MS);
       try {
-        const response = await fetch(`/api/clips/${roomId}`);
+        const response = await fetch(`/api/items/${roomId}`, controller ? { signal: controller.signal } : undefined);
         if (!isCurrent) return;
         if (response.ok) {
-          const data = await response.json();
-          setClips(prev => {
-            const syncingItems = prev.filter(c => c.status === 'syncing' || (c.id && c.id.toString().startsWith('temp_')));
-            const updatedServerItems = (data as TextClip[]).map(newC => {
-              const existing = prev.find(oldC => oldC.id === newC.id);
-              if (existing) {
-                return {
-                  ...newC,
-                  clientKey: existing.clientKey,
-                  status: existing.status,
-                };
-              }
-              return newC;
-            });
-            const filteredSyncing = syncingItems.filter(s => !updatedServerItems.some(u => u.id === s.id));
-            return [...filteredSyncing, ...updatedServerItems];
-          });
+          const data = await response.json() as { clips: TextClip[]; files: SharedFile[] };
+          setClips(prev => mergeServerItems(prev, data.clips));
+          setFiles(prev => mergeServerItems(prev, data.files));
         }
       } catch (err) {
-        console.error('Fetch clips failed:', err);
+        console.error('Fetch items failed:', err);
       } finally {
+        clearTimeout(timeout);
+        inFlight = false;
         if (isCurrent) {
           setClipsLoaded(true);
-        }
-      }
-    };
-
-    refreshClipsRef.current = fetchClips;
-    fetchClips();
-    const interval = setInterval(fetchClips, 5000);
-    return () => {
-      isCurrent = false;
-      clearInterval(interval);
-      refreshClipsRef.current = () => {};
-    };
-  }, [roomId]);
-
-  // Files Sync Logic
-  useEffect(() => {
-    let isCurrent = true;
-    setFilesLoaded(false);
-    const fetchFiles = async () => {
-      try {
-        const response = await fetch(`/api/files/${roomId}`);
-        if (!isCurrent) return;
-        if (response.ok) {
-          const data = await response.json();
-          setFiles(prev => {
-            const syncingItems = prev.filter(f => f.status === 'syncing' || (f.id && f.id.toString().startsWith('temp_')));
-            const updatedServerItems = (data as SharedFile[]).map(newF => {
-              const existing = prev.find(oldF => oldF.id === newF.id);
-              if (existing) {
-                return {
-                  ...newF,
-                  clientKey: existing.clientKey,
-                  status: existing.status,
-                };
-              }
-              return newF;
-            });
-            const filteredSyncing = syncingItems.filter(s => !updatedServerItems.some(u => u.id === s.id));
-            return [...filteredSyncing, ...updatedServerItems];
-          });
-        }
-      } catch (err) {
-        console.error('Fetch files failed:', err);
-      } finally {
-        if (isCurrent) {
           setFilesLoaded(true);
         }
       }
     };
 
-    refreshFilesRef.current = fetchFiles;
-    fetchFiles();
-    const interval = setInterval(fetchFiles, 10000);
+    refreshItemsRef.current = fetchItems;
+    fetchItems();
     return () => {
       isCurrent = false;
-      clearInterval(interval);
-      refreshFilesRef.current = () => {};
+      refreshItemsRef.current = () => {};
     };
   }, [roomId]);
 
-  // Refresh immediately when the browser tab becomes active again instead of waiting for the next poll.
+  // Poll only while someone is actually using the page: it is visible, the mouse is over it,
+  // and there was input recently. Touch and TV remotes have no hover, so recent input alone
+  // keeps them active; the idle timeout stops a mouse resting on an unattended page.
   useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') refreshAll();
+    let pointerInside = true;
+    let lastActivityAt = Date.now();
+
+    const isActive = () =>
+      document.visibilityState === 'visible' &&
+      pointerInside &&
+      Date.now() - lastActivityAt < ACTIVITY_TIMEOUT_MS;
+
+    const markActive = () => {
+      const wasActive = isActive();
+      pointerInside = true;
+      lastActivityAt = Date.now();
+      if (!wasActive) refreshAll();
     };
+
+    const onMouseOut = (e: MouseEvent) => {
+      if (!e.relatedTarget) pointerInside = false;
+    };
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') markActive();
+    };
+
+    const activityEvents = ['mousemove', 'mousedown', 'touchstart', 'keydown', 'wheel', 'scroll'] as const;
+    activityEvents.forEach(type => window.addEventListener(type, markActive, { passive: true, capture: true }));
+    document.addEventListener('mouseout', onMouseOut);
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onVisible);
+
+    const interval = setInterval(() => {
+      if (isActive()) refreshAll();
+    }, POLL_INTERVAL_MS);
+
     return () => {
+      activityEvents.forEach(type => window.removeEventListener(type, markActive, { capture: true }));
+      document.removeEventListener('mouseout', onMouseOut);
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('focus', onVisible);
+      clearInterval(interval);
     };
   }, []);
-
   // Unified file upload logic
   const uploadFilesDirectly = async (fileList: FileList | File[]) => {
     if (fileList.length === 0) return;

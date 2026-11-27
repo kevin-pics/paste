@@ -50,14 +50,18 @@ async function starredIds(env: Env, roomId: string, itemType: ItemType): Promise
   return new Set(results.map((r) => r.item_id));
 }
 
-async function handleClipsGet(env: Env, roomId: string): Promise<Response> {
+async function listClips(env: Env, roomId: string): Promise<TextClip[]> {
   const [{ results }, stars] = await Promise.all([
     env.DB.prepare(
       "SELECT id, content, updated_at as updatedAt FROM clips WHERE room_id = ? ORDER BY updated_at ASC"
     ).bind(roomId).all<TextClip>(),
     starredIds(env, roomId, "clip"),
   ]);
-  return json(results.map((c) => ({ ...c, starred: stars.has(c.id) })));
+  return results.map((c) => ({ ...c, starred: stars.has(c.id) }));
+}
+
+async function handleClipsGet(env: Env, roomId: string): Promise<Response> {
+  return json(await listClips(env, roomId));
 }
 
 async function handleStarPut(
@@ -147,7 +151,7 @@ async function handleFilesPost(env: Env, roomId: string, req: Request): Promise<
   return json(results);
 }
 
-async function handleFilesGet(env: Env, roomId: string): Promise<Response> {
+async function listFiles(env: Env, roomId: string): Promise<FileEntry[]> {
   const prefix = `${roomId}/`;
   const listAll = async () => {
     const objects: R2Object[] = [];
@@ -173,7 +177,16 @@ async function handleFilesGet(env: Env, roomId: string): Promise<Response> {
     };
   });
   files.sort((a, b) => a.uploadedAt - b.uploadedAt);
-  return json(files);
+  return files;
+}
+
+async function handleFilesGet(env: Env, roomId: string): Promise<Response> {
+  return json(await listFiles(env, roomId));
+}
+
+async function handleItemsGet(env: Env, roomId: string): Promise<Response> {
+  const [clips, files] = await Promise.all([listClips(env, roomId), listFiles(env, roomId)]);
+  return json({ clips, files });
 }
 
 function parseRange(header: string | null): R2Range | null {
@@ -352,6 +365,10 @@ export default {
     try {
       if (resource === "health" && method === "GET") {
         return json({ status: "ok", time: Date.now() });
+      }
+
+      if (resource === "items" && param2 && !param2.startsWith(".") && !param3 && method === "GET") {
+        return handleItemsGet(env, param2);
       }
 
       if (resource === "clips" && param2) {
