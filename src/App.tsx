@@ -21,7 +21,8 @@ import {
   File,
   Plus,
   ClipboardPlus,
-  Link
+  Link,
+  Star
 } from 'lucide-react';
 
 interface SharedFile {
@@ -29,15 +30,54 @@ interface SharedFile {
   name: string;
   size: number;
   uploadedAt: number;
+  starred?: boolean;
+  hasThumb?: boolean;
   status?: 'syncing' | 'synced';
   clientKey?: string;
 }
+
+const THUMB_MAX_SIZE = 200;
+
+// Resolves null for non-images or formats the browser can't decode (e.g. HEIC outside Safari).
+const createThumbnail = (file: File): Promise<Blob | null> => {
+  if (!file.type.startsWith('image/') || file.type === 'image/svg+xml') return Promise.resolve(null);
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    const done = (blob: Blob | null) => {
+      URL.revokeObjectURL(url);
+      resolve(blob);
+    };
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, THUMB_MAX_SIZE / Math.max(img.naturalWidth, img.naturalHeight));
+        const width = Math.max(1, Math.round(img.naturalWidth * scale));
+        const height = Math.max(1, Math.round(img.naturalHeight * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return done(null);
+        // JPEG has no alpha, so transparent pixels would otherwise turn black.
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        canvas.toBlob(blob => done(blob), 'image/jpeg', 0.8);
+      } catch {
+        done(null);
+      }
+    };
+    img.onerror = () => done(null);
+    img.src = url;
+  });
+};
 
 interface TextClip {
   id: string;
   content: string;
   updatedAt: number;
   isDuplicate?: boolean;
+  starred?: boolean;
   status?: 'syncing' | 'synced';
   clientKey?: string;
 }
@@ -48,7 +88,7 @@ export default function App() {
   const [clipsLoaded, setClipsLoaded] = useState(false);
   const [filesLoaded, setFilesLoaded] = useState(false);
   const [roomId, setRoomId] = useState('global');
-  const [activeTab, setActiveTab] = useState<'all' | 'text' | 'files'>('all');
+  const [activeTab, setActiveTab] = useState<'all' | 'text' | 'files' | 'starred'>('all');
   const [isUploading, setIsUploading] = useState(false);
   const [isDragActive, setIsDragActive] = useState(false);
   const [isAddTextOpen, setIsAddTextOpen] = useState(false);
@@ -56,10 +96,19 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [showQR, setShowQR] = useState(false);
   const [isClearConfirmOpen, setIsClearConfirmOpen] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<{ type: 'clip' | 'file'; id: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragCounter = useRef(0);
   const clipsRef = useRef<TextClip[]>([]);
+  const refreshClipsRef = useRef<() => void>(() => {});
+  const refreshFilesRef = useRef<() => void>(() => {});
+  const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(() => new Set());
+
+  const refreshAll = () => {
+    refreshClipsRef.current();
+    refreshFilesRef.current();
+  };
 
   const copyText = async (value: string) => {
     if (navigator.clipboard && window.isSecureContext) {
@@ -88,7 +137,7 @@ export default function App() {
       ok = false;
     }
     document.body.removeChild(textarea);
-    // Keep D-pad focus on the card that triggered the copy.
+    // Keep D-pad focus on the item that triggered the copy.
     if (previouslyFocused && previouslyFocused.focus) previouslyFocused.focus();
     return ok;
   };
@@ -160,11 +209,13 @@ export default function App() {
       }
     };
 
+    refreshClipsRef.current = fetchClips;
     fetchClips();
     const interval = setInterval(fetchClips, 5000);
     return () => {
       isCurrent = false;
       clearInterval(interval);
+      refreshClipsRef.current = () => {};
     };
   }, [roomId]);
 
@@ -204,13 +255,28 @@ export default function App() {
       }
     };
 
+    refreshFilesRef.current = fetchFiles;
     fetchFiles();
     const interval = setInterval(fetchFiles, 10000);
     return () => {
       isCurrent = false;
       clearInterval(interval);
+      refreshFilesRef.current = () => {};
     };
   }, [roomId]);
+
+  // Refresh immediately when the browser tab becomes active again instead of waiting for the next poll.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refreshAll();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+    };
+  }, []);
 
   // Unified file upload logic
   const uploadFilesDirectly = async (fileList: FileList | File[]) => {
@@ -235,10 +301,14 @@ export default function App() {
     // Add temp items to state instantly
     setFiles(prev => [...tempFiles, ...prev]);
 
+    const filesToSend = Array.from(fileList);
+    const thumbs = await Promise.all(filesToSend.map(createThumbnail));
     const formData = new FormData();
-    for (let i = 0; i < fileList.length; i++) {
-      formData.append('file', fileList[i]);
-    }
+    filesToSend.forEach((f, i) => {
+      formData.append('file', f);
+      const thumb = thumbs[i];
+      if (thumb) formData.append(`thumb_${i}`, thumb, 'thumb.jpg');
+    });
 
     try {
       const response = await fetch(`/api/files/${roomId}`, {
@@ -280,7 +350,7 @@ export default function App() {
         }, 2000);
 
         showToast(`${newFiles.length} file(s) uploaded successfully!`);
-        setActiveTab(prev => prev === 'text' ? 'all' : prev);
+        setActiveTab(prev => prev === 'text' || prev === 'starred' ? 'all' : prev);
       } else {
         // Remove temp files on failure
         setFiles(prev => prev.filter(f => !f.id.startsWith(`temp_${now}_`)));
@@ -311,16 +381,16 @@ export default function App() {
       if (pastedFiles && pastedFiles.length > 0) {
         e.preventDefault();
         await uploadFilesDirectly(pastedFiles);
-        setActiveTab(prev => prev === 'text' ? 'all' : prev);
+        setActiveTab(prev => prev === 'text' || prev === 'starred' ? 'all' : prev);
         return;
       }
 
       const pastedText = e.clipboardData?.getData('text/plain')?.trim();
       if (pastedText) {
         e.preventDefault();
-        setActiveTab(prev => prev === 'files' ? 'all' : prev);
+        setActiveTab(prev => prev === 'files' || prev === 'starred' ? 'all' : prev);
 
-        // Check locally before creating a temp card
+        // Check locally before creating a temp item
         const existingLocal = clipsRef.current.find(c => c.content === pastedText);
         if (existingLocal) {
           const now = Date.now();
@@ -384,7 +454,7 @@ export default function App() {
                 }));
               }, 2000);
 
-              showToast('Text card added!');
+              showToast('Text item added!');
             }
           } else {
             // Remove temp clip on error/failure
@@ -461,14 +531,14 @@ export default function App() {
         }
         if (fileBlobs.length > 0) {
           await uploadFilesDirectly(fileBlobs);
-          setActiveTab(prev => prev === 'text' ? 'all' : prev);
+          setActiveTab(prev => prev === 'text' || prev === 'starred' ? 'all' : prev);
           return;
         }
       }
       const text = await navigator.clipboard.readText();
       const trimmed = text.trim();
       if (!trimmed) return;
-      setActiveTab(prev => prev === 'files' ? 'all' : prev);
+      setActiveTab(prev => prev === 'files' || prev === 'starred' ? 'all' : prev);
       const existingLocal = clipsRef.current.find(c => c.content === trimmed);
       if (existingLocal) {
         const now = Date.now();
@@ -514,7 +584,7 @@ export default function App() {
                 return c;
               }));
             }, 2000);
-            showToast('Text card added!');
+            showToast('Text item added!');
           }
         } else {
           setClips(prev => prev.filter(c => c.id !== tempId));
@@ -527,8 +597,49 @@ export default function App() {
     }
   };
 
-  const handleFileDelete = async (fileId: string, e: React.MouseEvent) => {
+  const toggleStar = async (type: 'clip' | 'file', id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    const list: { id: string; starred?: boolean }[] = type === 'clip' ? clips : files;
+    const next = !list.find(item => item.id === id)?.starred;
+    const apply = (starred: boolean) => {
+      if (type === 'clip') setClips(prev => prev.map(c => c.id === id ? { ...c, starred } : c));
+      else setFiles(prev => prev.map(f => f.id === id ? { ...f, starred } : f));
+    };
+    apply(next);
+    try {
+      const response = await fetch(`/api/${type === 'clip' ? 'clips' : 'files'}/${roomId}/${id}/star`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ starred: next }),
+      });
+      if (!response.ok) throw new Error(`Status ${response.status}`);
+      showToast(next ? 'Added to favorites' : 'Removed from favorites');
+    } catch (err) {
+      console.error('Star toggle failed:', err);
+      apply(!next);
+      showToast('Failed to update favorite');
+    }
+  };
+
+  const requestDelete = (type: 'clip' | 'file', id: string, starred: boolean | undefined, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (starred) {
+      setPendingDelete({ type, id });
+      return;
+    }
+    if (type === 'clip') handleClipDelete(id);
+    else handleFileDelete(id);
+  };
+
+  const confirmPendingDelete = async () => {
+    if (!pendingDelete) return;
+    const { type, id } = pendingDelete;
+    setPendingDelete(null);
+    if (type === 'clip') await handleClipDelete(id);
+    else await handleFileDelete(id);
+  };
+
+  const handleFileDelete = async (fileId: string) => {
     try {
       const response = await fetch(`/api/files/${roomId}/${fileId}`, {
         method: 'DELETE',
@@ -542,15 +653,14 @@ export default function App() {
     }
   };
 
-  const handleClipDelete = async (clipId: string, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const handleClipDelete = async (clipId: string) => {
     try {
       const response = await fetch(`/api/clips/${roomId}/${clipId}`, {
         method: 'DELETE',
       });
       if (response.ok) {
         setClips(prev => prev.filter(c => c.id !== clipId));
-        showToast('Text card deleted');
+        showToast('Text item deleted');
       }
     } catch (err) {
       console.error('Delete failed:', err);
@@ -581,7 +691,7 @@ export default function App() {
     const textToSubmit = manualText.trim();
     if (!textToSubmit) return;
 
-    // Check locally before creating a temp card
+    // Check locally before creating a temp item
     const existingLocal = clips.find(c => c.content === textToSubmit);
     if (existingLocal) {
       const now = Date.now();
@@ -614,7 +724,7 @@ export default function App() {
     setClips(prev => [tempClip, ...prev]);
     setManualText('');
     setIsAddTextOpen(false);
-    setActiveTab(prev => prev === 'files' ? 'all' : prev);
+    setActiveTab(prev => prev === 'files' || prev === 'starred' ? 'all' : prev);
 
     try {
       const response = await fetch(`/api/clips/${roomId}`, {
@@ -650,7 +760,7 @@ export default function App() {
             }));
           }, 2000);
 
-          showToast('Text card added!');
+          showToast('Text item added!');
         }
       } else {
         // Remove temp clip on failure
@@ -681,7 +791,7 @@ export default function App() {
     document.body.removeChild(link);
   };
 
-  // Lets TV remotes (D-pad + OK) activate focusable cards.
+  // Lets TV remotes (D-pad + OK) activate focusable items.
   const activateOnEnter = (action: () => void) => (e: React.KeyboardEvent<HTMLElement>) => {
     if (e.target !== e.currentTarget) return;
     if (e.key === 'Enter' || e.key === ' ' || e.keyCode === 13 || e.keyCode === 23) {
@@ -690,6 +800,30 @@ export default function App() {
     }
   };
 
+  const formatTimestamp = (ts: number) => {
+    const date = new Date(ts);
+    const now = new Date();
+    const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (date.toDateString() === now.toDateString()) return time;
+    const day = date.toLocaleDateString([], date.getFullYear() === now.getFullYear()
+      ? { month: '2-digit', day: '2-digit' }
+      : { year: 'numeric', month: '2-digit', day: '2-digit' });
+    return `${day} ${time}`;
+  };
+
+  const renderStarButton = (type: 'clip' | 'file', id: string, starred?: boolean) => (
+    <button
+      onClick={(e) => toggleStar(type, id, e)}
+      className={`p-1.5 rounded-lg transition-all cursor-pointer ${
+        starred ? 'text-amber-500 hover:bg-amber-50' : 'text-gray-400 hover:text-amber-500 hover:bg-amber-50'
+      }`}
+      title={starred ? 'Remove from favorites' : 'Add to favorites'}
+      aria-pressed={!!starred}
+    >
+      <Star size={13} fill={starred ? 'currentColor' : 'none'} />
+    </button>
+  );
+
   const formatFileSize = (bytes: number) => {
     if (bytes === 0) return '0 B';
     const k = 1024;
@@ -697,6 +831,8 @@ export default function App() {
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
   };
+
+  const isImageFile = (name: string) => /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)$/i.test(name);
 
   const renderContentWithLinks = (text: string) => {
     const urlRegex = /(https?:\/\/[^\s]+)/g;
@@ -735,8 +871,11 @@ export default function App() {
     if (activeTab === 'all') return true;
     if (activeTab === 'text') return item.itemType === 'text';
     if (activeTab === 'files') return item.itemType === 'file';
+    if (activeTab === 'starred') return !!item.starred;
     return true;
   });
+
+  const starredCount = combinedItems.filter(item => item.starred).length;
 
   const shareUrl = window.location.href;
 
@@ -837,17 +976,23 @@ export default function App() {
           {/* Left section: Filters */}
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-1.5 bg-gray-50 p-1 rounded-xl">
-              {(['all', 'text', 'files'] as const).map((tab) => (
+              {(['all', 'text', 'files', 'starred'] as const).map((tab) => (
                 <button
                   key={tab}
-                  onClick={() => setActiveTab(tab)}
+                  onClick={() => { setActiveTab(tab); refreshAll(); }}
                   className={`px-4 py-2 text-xs font-semibold capitalize rounded-lg transition-all cursor-pointer ${
                     activeTab === tab
                       ? 'bg-white text-blue-600 shadow-sm font-bold'
                       : 'text-gray-500 hover:text-gray-900'
                   }`}
                 >
-                  {tab === 'all' ? 'All items' : tab === 'text' ? `Text Clips (${clips.length})` : `Files (${files.length})`}
+                  {tab === 'all'
+                    ? 'All'
+                    : tab === 'text'
+                      ? `Text Clips (${clips.length})`
+                      : tab === 'files'
+                        ? `Files (${files.length})`
+                        : `Favorites (${starredCount})`}
                 </button>
               ))}
             </div>
@@ -909,7 +1054,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Cards Grid */}
+        {/* Items Grid */}
         <div className="min-h-[40vh] flex flex-col justify-center">
           {!(clipsLoaded && filesLoaded) ? (
             <div className="flex flex-col items-center justify-center p-12">
@@ -922,8 +1067,14 @@ export default function App() {
                 <FileText size={32} />
               </div>
               <h3 className="text-lg font-bold text-gray-800">
-                <span className="md:hidden">Add any text or file.</span>
-                <span className="hidden md:inline">Paste or drop anything here.</span>
+                {activeTab === 'starred' ? (
+                  'No favorites yet.'
+                ) : (
+                  <>
+                    <span className="md:hidden">Add any text or file.</span>
+                    <span className="hidden md:inline">Paste or drop anything here.</span>
+                  </>
+                )}
               </h3>
             </div>
           ) : (
@@ -977,15 +1128,18 @@ export default function App() {
                           </p>
                         </div>
                         <div className="flex items-center justify-between px-4 py-2.5 border-t border-gray-100 shrink-0 text-[10px] text-gray-400 font-mono">
-                          <span>{new Date(clip.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                          <span>{formatTimestamp(clip.updatedAt)}</span>
                           {clip.status !== 'syncing' && (
-                            <button
-                              onClick={(e) => handleClipDelete(clip.id, e)}
-                              className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all cursor-pointer"
-                              title="Delete card"
-                            >
-                              <Trash2 size={13} />
-                            </button>
+                            <div className="flex items-center gap-1">
+                              {renderStarButton('clip', clip.id, clip.starred)}
+                              <button
+                                onClick={(e) => requestDelete('clip', clip.id, clip.starred, e)}
+                                className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all cursor-pointer"
+                                title="Delete item"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
                           )}
                         </div>
                       </div>
@@ -1008,7 +1162,7 @@ export default function App() {
                         <div className="bg-indigo-50 border-b border-gray-200 px-4 py-2.5 flex items-center justify-between text-xs font-mono shrink-0">
                           <span className="flex items-center gap-1.5 font-semibold text-indigo-700">
                             <File size={11} />
-                            Shared File
+                            File
                           </span>
                           <div className="relative h-4 w-36 flex justify-end items-center">
                             <span className={`absolute right-0 transition-opacity duration-300 flex items-center gap-1 font-semibold text-blue-500 whitespace-nowrap ${
@@ -1033,9 +1187,23 @@ export default function App() {
                         </div>
                         <div className="flex-1 overflow-hidden flex flex-col px-4 pt-3">
                           <div className="flex items-start gap-3">
-                            <div className="bg-indigo-50/80 p-3 rounded-xl text-indigo-600 shrink-0 border border-indigo-100 group-hover:scale-105 transition-transform duration-200">
-                              <FileText size={24} />
-                            </div>
+                            {file.status !== 'syncing' && !file.id.startsWith('temp_') && (file.hasThumb || isImageFile(file.name)) && !brokenThumbs.has(file.id) ? (
+                              <div className="w-[50px] h-[50px] p-1 rounded-xl shrink-0 border border-indigo-100 bg-indigo-50/80 group-hover:scale-105 transition-transform duration-200">
+                                <img
+                                  src={`/api/files/${roomId}/${file.id}${file.hasThumb ? '/thumb' : ''}`}
+                                  alt={file.name}
+                                  loading="lazy"
+                                  decoding="async"
+                                  draggable={false}
+                                  className="block w-full h-full object-cover rounded-lg bg-white"
+                                  onError={() => setBrokenThumbs(prev => new Set(prev).add(file.id))}
+                                />
+                              </div>
+                            ) : (
+                              <div className="bg-indigo-50/80 p-3 rounded-xl text-indigo-600 shrink-0 border border-indigo-100 group-hover:scale-105 transition-transform duration-200">
+                                <FileText size={24} />
+                              </div>
+                            )}
                             <div className="min-w-0">
                               <p className="text-sm font-semibold text-gray-800 break-all line-clamp-3 leading-snug">{file.name}</p>
                               <p className="text-xs text-gray-400 font-mono mt-1">{formatFileSize(file.size)}</p>
@@ -1043,7 +1211,7 @@ export default function App() {
                           </div>
                         </div>
                         <div className="flex items-center justify-between px-4 py-2.5 border-t border-gray-100 shrink-0 text-[10px] text-gray-400 font-mono">
-                          <span>{new Date(file.uploadedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                          <span>{formatTimestamp(file.uploadedAt)}</span>
                           {file.status !== 'syncing' && (
                             <div className="flex items-center gap-1">
                               <button
@@ -1057,8 +1225,9 @@ export default function App() {
                               >
                                 <Link size={13} />
                               </button>
+                              {renderStarButton('file', file.id, file.starred)}
                               <button
-                                onClick={(e) => handleFileDelete(file.id, e)}
+                                onClick={(e) => requestDelete('file', file.id, file.starred, e)}
                                 className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all cursor-pointer"
                                 title="Delete file"
                               >
@@ -1189,7 +1358,7 @@ export default function App() {
                 </div>
 
                 <p className="text-sm text-gray-500 leading-relaxed">
-                  Are you sure you want to permanently delete all text cards and files in this room? This action cannot be undone.
+                  Are you sure you want to permanently delete all text items and files in this room? This action cannot be undone.
                 </p>
 
                 <div className="flex justify-end gap-2 pt-2">
@@ -1205,6 +1374,61 @@ export default function App() {
                     className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-colors cursor-pointer"
                   >
                     Clear All
+                  </button>
+                </div>
+              </motion.div>
+            </div>
+          </>
+        )}
+      </AnimatePresence>
+
+      {/* Delete Starred Item Confirmation Modal */}
+      <AnimatePresence>
+        {pendingDelete && (
+          <>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setPendingDelete(null)}
+              className="fixed inset-0 bg-black/40 z-50 backdrop-blur-[1px]"
+            />
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 pointer-events-none">
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95, y: 20 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.95, y: 20 }}
+                className="pointer-events-auto bg-white w-full max-w-sm rounded-2xl shadow-2xl border border-gray-100 p-6 flex flex-col space-y-4"
+              >
+                <div className="flex items-center justify-between">
+                  <h3 className="text-base font-bold text-gray-900">
+                    Delete Favorite Item?
+                  </h3>
+                  <button
+                    onClick={() => setPendingDelete(null)}
+                    className="p-1.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors cursor-pointer"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+
+                <p className="text-sm text-gray-500 leading-relaxed">
+                  This item is in your favorites. Are you sure you want to permanently delete it?
+                </p>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setPendingDelete(null)}
+                    className="px-4 py-2 border border-gray-200 hover:bg-gray-50 text-gray-600 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={confirmPendingDelete}
+                    className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-colors cursor-pointer"
+                  >
+                    Delete
                   </button>
                 </div>
               </motion.div>

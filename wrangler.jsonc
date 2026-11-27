@@ -13,6 +13,8 @@
   "r2_buckets": [
     { "binding": "FILES", "bucket_name": "paste-files" }
   ],
+  // Daily purge of unstarred items older than 30 days.
+  "triggers": { "crons": ["0 3 * * *"] },
   "d1_databases": [
     { "binding": "DB", "database_name": "paste-clips", "database_id": "b78a12a1-369e-486b-8869-81159a1fd395" }
   ]

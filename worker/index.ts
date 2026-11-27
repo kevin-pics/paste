@@ -8,6 +8,7 @@ interface TextClip {
   id: string;
   content: string;
   updatedAt: number;
+  starred?: boolean;
 }
 
 interface FileEntry {
@@ -15,7 +16,18 @@ interface FileEntry {
   name: string;
   size: number;
   uploadedAt: number;
+  starred?: boolean;
+  hasThumb?: boolean;
 }
+
+type ItemType = "clip" | "file";
+
+const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+// Room IDs can't contain ".", so this prefix never collides with a room's file prefix.
+const THUMB_PREFIX = ".thumbs/";
+const MAX_THUMB_BYTES = 512 * 1024;
+
+const thumbKey = (roomId: string, fileId: string) => `${THUMB_PREFIX}${roomId}/${fileId}`;
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -31,11 +43,46 @@ function safeFileName(name: string): string {
   return name.replace(/[^a-zA-Z0-9.\-_]/g, "_");
 }
 
-async function handleClipsGet(env: Env, roomId: string): Promise<Response> {
+async function starredIds(env: Env, roomId: string, itemType: ItemType): Promise<Set<string>> {
   const { results } = await env.DB.prepare(
-    "SELECT id, content, updated_at as updatedAt FROM clips WHERE room_id = ? ORDER BY updated_at ASC"
-  ).bind(roomId).all<TextClip>();
-  return json(results);
+    "SELECT item_id FROM stars WHERE room_id = ? AND item_type = ?"
+  ).bind(roomId, itemType).all<{ item_id: string }>();
+  return new Set(results.map((r) => r.item_id));
+}
+
+async function handleClipsGet(env: Env, roomId: string): Promise<Response> {
+  const [{ results }, stars] = await Promise.all([
+    env.DB.prepare(
+      "SELECT id, content, updated_at as updatedAt FROM clips WHERE room_id = ? ORDER BY updated_at ASC"
+    ).bind(roomId).all<TextClip>(),
+    starredIds(env, roomId, "clip"),
+  ]);
+  return json(results.map((c) => ({ ...c, starred: stars.has(c.id) })));
+}
+
+async function handleStarPut(
+  env: Env,
+  roomId: string,
+  itemType: ItemType,
+  itemId: string,
+  req: Request
+): Promise<Response> {
+  const body = await req.json<{ starred?: boolean }>();
+  if (typeof body.starred !== "boolean") return json({ error: "starred must be a boolean" }, 400);
+  if (body.starred) {
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO stars (room_id, item_type, item_id) VALUES (?, ?, ?)"
+    ).bind(roomId, itemType, itemId).run();
+  } else {
+    await unstar(env, roomId, itemType, itemId);
+  }
+  return json({ success: true, starred: body.starred });
+}
+
+function unstar(env: Env, roomId: string, itemType: ItemType, itemId: string) {
+  return env.DB.prepare(
+    "DELETE FROM stars WHERE room_id = ? AND item_type = ? AND item_id = ?"
+  ).bind(roomId, itemType, itemId).run();
 }
 
 async function handleClipsPost(env: Env, roomId: string, req: Request): Promise<Response> {
@@ -52,7 +99,8 @@ async function handleClipsPost(env: Env, roomId: string, req: Request): Promise<
     await env.DB.prepare(
       "UPDATE clips SET updated_at = ? WHERE id = ?"
     ).bind(updatedAt, existing.id).run();
-    return json({ ...existing, updatedAt, isDuplicate: true });
+    const starred = (await starredIds(env, roomId, "clip")).has(existing.id);
+    return json({ ...existing, updatedAt, starred, isDuplicate: true });
   }
 
   const id = `clip-${Date.now()}-${crypto.randomUUID().slice(0, 7)}`;
@@ -68,6 +116,7 @@ async function handleClipsDelete(env: Env, roomId: string, clipId: string): Prom
     "DELETE FROM clips WHERE id = ? AND room_id = ?"
   ).bind(clipId, roomId).run();
   if (result.meta.changes === 0) return json({ error: "Clip not found" }, 404);
+  await unstar(env, roomId, "clip", clipId);
   return json({ success: true });
 }
 
@@ -77,28 +126,52 @@ async function handleFilesPost(env: Env, roomId: string, req: Request): Promise<
   if (fileEntries.length === 0) return json({ error: "No files uploaded" }, 400);
 
   const results: FileEntry[] = [];
-  for (const file of fileEntries) {
+  for (let i = 0; i < fileEntries.length; i++) {
+    const file = fileEntries[i];
     const id = `${Date.now()}-${safeFileName(file.name)}`;
     const key = `${roomId}/${id}`;
     const buffer = await file.arrayBuffer();
+    const thumb = formData.get(`thumb_${i}`) as unknown as File | null;
+    const hasThumb = !!thumb && typeof thumb !== "string" && thumb.size > 0 && thumb.size <= MAX_THUMB_BYTES;
+    if (hasThumb) {
+      await env.FILES.put(thumbKey(roomId, id), await thumb.arrayBuffer(), {
+        httpMetadata: { contentType: thumb.type || "image/jpeg" },
+      });
+    }
     await env.FILES.put(key, buffer, {
       httpMetadata: { contentType: file.type || "application/octet-stream" },
-      customMetadata: { name: file.name },
+      customMetadata: hasThumb ? { name: file.name, thumb: "1" } : { name: file.name },
     });
-    results.push({ id, name: file.name, size: buffer.byteLength, uploadedAt: Date.now() });
+    results.push({ id, name: file.name, size: buffer.byteLength, uploadedAt: Date.now(), hasThumb });
   }
   return json(results);
 }
 
 async function handleFilesGet(env: Env, roomId: string): Promise<Response> {
   const prefix = `${roomId}/`;
-  const listed = await env.FILES.list({ prefix });
-  const files: FileEntry[] = listed.objects.map((obj) => ({
-    id: obj.key.slice(prefix.length),
-    name: obj.customMetadata?.name ?? obj.key.slice(prefix.length).replace(/^\d+-/, ""),
-    size: obj.size,
-    uploadedAt: obj.uploaded.getTime(),
-  }));
+  const listAll = async () => {
+    const objects: R2Object[] = [];
+    let cursor: string | undefined;
+    do {
+      // `include` is a real R2 option that the bundled workers-types omit.
+      const listed = await env.FILES.list({ prefix, cursor, include: ["customMetadata"] } as R2ListOptions);
+      objects.push(...listed.objects);
+      cursor = listed.truncated ? listed.cursor : undefined;
+    } while (cursor);
+    return objects;
+  };
+  const [objects, stars] = await Promise.all([listAll(), starredIds(env, roomId, "file")]);
+  const files: FileEntry[] = objects.map((obj) => {
+    const id = obj.key.slice(prefix.length);
+    return {
+      id,
+      name: obj.customMetadata?.name ?? id.replace(/^\d+-/, ""),
+      size: obj.size,
+      uploadedAt: obj.uploaded.getTime(),
+      starred: stars.has(id),
+      hasThumb: obj.customMetadata?.thumb === "1",
+    };
+  });
   files.sort((a, b) => a.uploadedAt - b.uploadedAt);
   return json(files);
 }
@@ -183,26 +256,84 @@ async function handleFileDownload(
   return new Response(object.body, { status: 200, headers });
 }
 
+async function handleThumbGet(env: Env, roomId: string, fileId: string): Promise<Response> {
+  const object = await env.FILES.get(thumbKey(roomId, fileId));
+  if (!object) return new Response("Thumbnail not found", { status: 404 });
+  return new Response(object.body, {
+    headers: {
+      "Content-Type": object.httpMetadata?.contentType ?? "image/jpeg",
+      // File IDs are never reused, so a thumbnail never changes.
+      "Cache-Control": "public, max-age=31536000, immutable",
+      "ETag": object.httpEtag,
+    },
+  });
+}
+
 async function handleFileDelete(env: Env, roomId: string, fileId: string): Promise<Response> {
-  await env.FILES.delete(`${roomId}/${fileId}`);
+  await env.FILES.delete([`${roomId}/${fileId}`, thumbKey(roomId, fileId)]);
+  await unstar(env, roomId, "file", fileId);
   return json({ success: true });
 }
 
 async function handleClear(env: Env, roomId: string): Promise<Response> {
-  await env.DB.prepare("DELETE FROM clips WHERE room_id = ?").bind(roomId).run();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM clips WHERE room_id = ?").bind(roomId),
+    env.DB.prepare("DELETE FROM stars WHERE room_id = ?").bind(roomId),
+  ]);
 
-  const prefix = `${roomId}/`;
-  let cursor: string | undefined;
-  do {
-    const listed = await env.FILES.list({ prefix, cursor });
-    await Promise.all(listed.objects.map((obj) => env.FILES.delete(obj.key)));
-    cursor = listed.truncated ? listed.cursor : undefined;
-  } while (cursor);
+  for (const prefix of [`${roomId}/`, `${THUMB_PREFIX}${roomId}/`]) {
+    let cursor: string | undefined;
+    do {
+      const listed = await env.FILES.list({ prefix, cursor });
+      await Promise.all(listed.objects.map((obj) => env.FILES.delete(obj.key)));
+      cursor = listed.truncated ? listed.cursor : undefined;
+    } while (cursor);
+  }
 
   return json({ success: true });
 }
 
+async function purgeExpired(env: Env, now = Date.now()): Promise<{ clips: number; files: number }> {
+  const cutoff = now - RETENTION_MS;
+
+  const clipResult = await env.DB.prepare(
+    `DELETE FROM clips WHERE updated_at < ? AND NOT EXISTS (
+       SELECT 1 FROM stars s WHERE s.item_type = 'clip' AND s.room_id = clips.room_id AND s.item_id = clips.id
+     )`
+  ).bind(cutoff).run();
+
+  const { results } = await env.DB.prepare(
+    "SELECT room_id, item_id FROM stars WHERE item_type = 'file'"
+  ).all<{ room_id: string; item_id: string }>();
+  const starredKeys = new Set(results.map((r) => `${r.room_id}/${r.item_id}`));
+
+  let deletedFiles = 0;
+  let cursor: string | undefined;
+  do {
+    const listed = await env.FILES.list({ cursor });
+    const expired = listed.objects
+      .filter((obj) => {
+        const fileKey = obj.key.startsWith(THUMB_PREFIX) ? obj.key.slice(THUMB_PREFIX.length) : obj.key;
+        return obj.uploaded.getTime() < cutoff && !starredKeys.has(fileKey);
+      })
+      .map((obj) => obj.key);
+    if (expired.length > 0) {
+      await env.FILES.delete(expired);
+      deletedFiles += expired.length;
+    }
+    cursor = listed.truncated ? listed.cursor : undefined;
+  } while (cursor);
+
+  return { clips: clipResult.meta.changes ?? 0, files: deletedFiles };
+}
+
 export default {
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(
+      purgeExpired(env).then((r) => console.log(`Purged ${r.clips} clip(s) and ${r.files} file(s)`))
+    );
+  },
+
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -215,6 +346,7 @@ export default {
     const resource = segments[1];
     const param2 = segments[2];
     const param3 = segments[3];
+    const param4 = segments[4];
     const method = request.method;
 
     try {
@@ -225,17 +357,20 @@ export default {
       if (resource === "clips" && param2) {
         if (method === "GET" && !param3) return handleClipsGet(env, param2);
         if (method === "POST" && !param3) return handleClipsPost(env, param2, request);
-        if (method === "DELETE" && param3) return handleClipsDelete(env, param2, param3);
+        if (method === "DELETE" && param3 && !param4) return handleClipsDelete(env, param2, param3);
+        if (method === "PUT" && param3 && param4 === "star") return handleStarPut(env, param2, "clip", param3, request);
       }
 
-      if (resource === "files" && param2) {
+      if (resource === "files" && param2 && !param2.startsWith(".")) {
+        if (method === "GET" && param3 && param4 === "thumb") return handleThumbGet(env, param2, param3);
         if (method === "POST" && !param3) return handleFilesPost(env, param2, request);
         if (method === "GET" && !param3) return handleFilesGet(env, param2);
         if ((method === "GET" || method === "HEAD") && param3) return handleFileDownload(env, param2, param3, request, method === "HEAD");
-        if (method === "DELETE" && param3) return handleFileDelete(env, param2, param3);
+        if (method === "DELETE" && param3 && !param4) return handleFileDelete(env, param2, param3);
+        if (method === "PUT" && param3 && param4 === "star") return handleStarPut(env, param2, "file", param3, request);
       }
 
-      if (resource === "clear" && param2 && method === "DELETE") {
+      if (resource === "clear" && param2 && !param2.startsWith(".") && method === "DELETE") {
         return handleClear(env, param2);
       }
 
