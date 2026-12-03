@@ -40,6 +40,38 @@ const THUMB_MAX_SIZE = 200;
 const POLL_INTERVAL_MS = 5000;
 const ACTIVITY_TIMEOUT_MS = 60000;
 const FETCH_TIMEOUT_MS = 15000;
+// Bad links can leave an upload hanging for minutes; give up once no bytes have moved for this long.
+const UPLOAD_STALL_TIMEOUT_MS = 30000;
+// Browsers without upload progress events can't detect a stall, so cap the whole request instead.
+const UPLOAD_NO_PROGRESS_TIMEOUT_MS = 10 * 60 * 1000;
+
+const postFormData = (url: string, body: FormData) =>
+  new Promise<{ status: number; contentType: string | null; text: string }>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const canTrackProgress = !!xhr.upload;
+    const limit = canTrackProgress ? UPLOAD_STALL_TIMEOUT_MS : UPLOAD_NO_PROGRESS_TIMEOUT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const armTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        xhr.abort();
+        reject(new Error('Upload timed out'));
+      }, limit);
+    };
+    xhr.open('POST', url);
+    if (canTrackProgress) xhr.upload.onprogress = armTimer;
+    xhr.onprogress = armTimer;
+    xhr.onload = () => {
+      clearTimeout(timer);
+      resolve({ status: xhr.status, contentType: xhr.getResponseHeader('content-type'), text: xhr.responseText });
+    };
+    xhr.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error('Network error'));
+    };
+    armTimer();
+    xhr.send(body);
+  });
 
 // Resolves null for non-images or formats the browser can't decode (e.g. HEIC outside Safari).
 const createThumbnail = (file: File): Promise<Blob | null> => {
@@ -92,7 +124,6 @@ export default function App() {
   const [filesLoaded, setFilesLoaded] = useState(false);
   const [roomId, setRoomId] = useState('global');
   const [activeTab, setActiveTab] = useState<'all' | 'text' | 'files' | 'starred'>('all');
-  const [isUploading, setIsUploading] = useState(false);
   const [isDragActive, setIsDragActive] = useState(false);
   const [isAddTextOpen, setIsAddTextOpen] = useState(false);
   const [manualText, setManualText] = useState('');
@@ -272,7 +303,6 @@ export default function App() {
   const uploadFilesDirectly = async (fileList: FileList | File[]) => {
     if (fileList.length === 0) return;
 
-    setIsUploading(true);
     const now = Date.now();
     const tempFiles: SharedFile[] = [];
     for (let i = 0; i < fileList.length; i++) {
@@ -301,22 +331,19 @@ export default function App() {
     });
 
     try {
-      const response = await fetch(`/api/files/${roomId}`, {
-        method: 'POST',
-        body: formData,
-      });
-      
-      const contentType = response.headers.get("content-type");
-      if (!contentType || !contentType.includes("application/json")) {
-        const text = await response.text();
-        console.error(`[ERROR] Non-JSON response from upload:`, text.slice(0, 100));
+      const response = await postFormData(`/api/files/${roomId}`, formData);
+      const ok = response.status >= 200 && response.status < 300;
+
+      if (!response.contentType || !response.contentType.includes("application/json")) {
+        console.error(`[ERROR] Non-JSON response from upload:`, response.text.slice(0, 100));
         // Remove temp files on error
         setFiles(prev => prev.filter(f => !f.id.startsWith(`temp_${now}_`)));
+        showToast(response.status === 413 ? 'Upload failed: file too large' : 'Upload failed');
         return;
       }
 
-      if (response.ok) {
-        const newFiles: SharedFile[] = await response.json();
+      if (ok) {
+        const newFiles: SharedFile[] = JSON.parse(response.text);
         const syncedFiles = newFiles.map((f, i) => ({
           ...f,
           clientKey: tempFiles[i]?.clientKey || `temp_${now}_${i}`,
@@ -345,13 +372,13 @@ export default function App() {
         // Remove temp files on failure
         setFiles(prev => prev.filter(f => !f.id.startsWith(`temp_${now}_`)));
         console.error(`[ERROR] Upload failed with status ${response.status}`);
+        showToast('Upload failed');
       }
     } catch (err) {
       // Remove temp files on error
       setFiles(prev => prev.filter(f => !f.id.startsWith(`temp_${now}_`)));
       console.error('Upload failed:', err);
-    } finally {
-      setIsUploading(false);
+      showToast('Upload failed: network is too slow or unreachable');
     }
   };
 
@@ -499,10 +526,11 @@ export default function App() {
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
+    const files = Array.from<File>(e.target.files || []);
+    // Reset right away so picking the same file during a pending upload still fires change.
+    e.target.value = '';
+    if (files.length === 0) return;
     await uploadFilesDirectly(files);
-    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   const pasteFromClipboard = async () => {
@@ -1003,9 +1031,8 @@ export default function App() {
             {/* Upload: mobile only */}
             <button
               onClick={() => fileInputRef.current?.click()}
-              disabled={isUploading}
-              className="md:hidden flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1 sm:py-2 bg-white border border-gray-300 hover:bg-gray-50 text-gray-700 rounded-lg sm:rounded-xl cursor-pointer transition-colors disabled:opacity-50 text-xs sm:text-sm font-medium"
-              title={isUploading ? 'Uploading...' : 'Upload File'}
+              className="md:hidden flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1 sm:py-2 bg-white border border-gray-300 hover:bg-gray-50 text-gray-700 rounded-lg sm:rounded-xl cursor-pointer transition-colors text-xs sm:text-sm font-medium"
+              title="Upload File"
             >
               <UploadCloud size={14} />
               Upload
