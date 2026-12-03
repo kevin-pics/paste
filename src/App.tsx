@@ -338,7 +338,7 @@ export default function App() {
         console.error(`[ERROR] Non-JSON response from upload:`, response.text.slice(0, 100));
         // Remove temp files on error
         setFiles(prev => prev.filter(f => !f.id.startsWith(`temp_${now}_`)));
-        showToast(response.status === 413 ? 'Upload failed: file too large' : 'Upload failed');
+        showToast(response.status === 413 ? 'Upload failed: file is too large' : 'Upload failed');
         return;
       }
 
@@ -366,7 +366,7 @@ export default function App() {
           }));
         }, 2000);
 
-        showToast(`${newFiles.length} file(s) uploaded successfully!`);
+        showToast(newFiles.length === 1 ? 'File uploaded' : `${newFiles.length} files uploaded`);
         setActiveTab(prev => prev === 'text' || prev === 'starred' ? 'all' : prev);
       } else {
         // Remove temp files on failure
@@ -378,7 +378,7 @@ export default function App() {
       // Remove temp files on error
       setFiles(prev => prev.filter(f => !f.id.startsWith(`temp_${now}_`)));
       console.error('Upload failed:', err);
-      showToast('Upload failed: network is too slow or unreachable');
+      showToast('Upload failed: network too slow or unreachable');
     }
   };
 
@@ -420,7 +420,7 @@ export default function App() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ content: pastedText }),
           }).catch(() => {});
-          showToast('Already exists!');
+          showToast('Already added');
           return;
         }
 
@@ -453,7 +453,7 @@ export default function App() {
                 const filtered = prev.filter(c => c.id !== tempId && c.id !== syncedClip.id);
                 return [syncedClip, ...filtered];
               });
-              showToast('Already exists!');
+              showToast('Already added');
             } else {
               setClips(prev => {
                 const filtered = prev.filter(c => c.id !== tempId);
@@ -471,7 +471,7 @@ export default function App() {
                 }));
               }, 2000);
 
-              showToast('Text item added!');
+              showToast('Text added');
             }
           } else {
             // Remove temp clip on error/failure
@@ -569,7 +569,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ content: trimmed }),
         }).catch(() => {});
-        showToast('Already exists!');
+        showToast('Already added');
         return;
       }
       const now = Date.now();
@@ -590,7 +590,7 @@ export default function App() {
               const filtered = prev.filter(c => c.id !== tempId && c.id !== syncedClip.id);
               return [syncedClip, ...filtered];
             });
-            showToast('Already exists!');
+            showToast('Already added');
           } else {
             setClips(prev => {
               const filtered = prev.filter(c => c.id !== tempId);
@@ -602,7 +602,7 @@ export default function App() {
                 return c;
               }));
             }, 2000);
-            showToast('Text item added!');
+            showToast('Text added');
           }
         } else {
           setClips(prev => prev.filter(c => c.id !== tempId));
@@ -611,7 +611,7 @@ export default function App() {
         setClips(prev => prev.filter(c => c.id !== tempId));
       }
     } catch {
-      showToast('Cannot access clipboard');
+      showToast("Can't access clipboard");
     }
   };
 
@@ -635,7 +635,7 @@ export default function App() {
     } catch (err) {
       console.error('Star toggle failed:', err);
       apply(!next);
-      showToast('Failed to update favorite');
+      showToast("Couldn't update favorite");
     }
   };
 
@@ -664,7 +664,7 @@ export default function App() {
       });
       if (response.ok) {
         setFiles(prev => prev.filter(f => f.id !== fileId));
-        showToast('File deleted successfully');
+        showToast('File deleted');
       }
     } catch (err) {
       console.error('Delete failed:', err);
@@ -678,7 +678,7 @@ export default function App() {
       });
       if (response.ok) {
         setClips(prev => prev.filter(c => c.id !== clipId));
-        showToast('Text item deleted');
+        showToast('Text deleted');
       }
     } catch (err) {
       console.error('Delete failed:', err);
@@ -693,14 +693,14 @@ export default function App() {
       if (response.ok) {
         setClips([]);
         setFiles([]);
-        showToast('All items cleared successfully!');
+        showToast('All items cleared');
         setIsClearConfirmOpen(false);
       } else {
-        showToast('Failed to clear items');
+        showToast("Couldn't clear items");
       }
     } catch (err) {
       console.error('Clear failed:', err);
-      showToast('Error occurred while clearing');
+      showToast("Couldn't clear items");
     }
   };
 
@@ -724,7 +724,7 @@ export default function App() {
       }).catch(() => {});
       setManualText('');
       setIsAddTextOpen(false);
-      showToast('Already exists!');
+      showToast('Already added');
       return;
     }
 
@@ -760,7 +760,7 @@ export default function App() {
             const filtered = prev.filter(c => c.id !== tempId && c.id !== syncedClip.id);
             return [syncedClip, ...filtered];
           });
-          showToast('Already exists!');
+          showToast('Already added');
         } else {
           setClips(prev => {
             const filtered = prev.filter(c => c.id !== tempId);
@@ -778,25 +778,25 @@ export default function App() {
             }));
           }, 2000);
 
-          showToast('Text item added!');
+          showToast('Text added');
         }
       } else {
         // Remove temp clip on failure
         setClips(prev => prev.filter(c => c.id !== tempId));
-        showToast('Failed to add text clip');
+        showToast("Couldn't add text");
       }
     } catch (err) {
       console.error('Failed to save manual text:', err);
       // Remove temp clip on error
       setClips(prev => prev.filter(c => c.id !== tempId));
-      showToast('Error occurred while adding text clip');
+      showToast("Couldn't add text");
     }
   };
 
   const copyClip = async (clip: TextClip) => {
     if (clip.status === 'syncing') return;
     const ok = await copyText(clip.content.trim());
-    showToast(ok ? 'Text copied to clipboard!' : 'Cannot access clipboard');
+    showToast(ok ? 'Text copied' : "Can't access clipboard");
   };
 
   const downloadFile = (file: SharedFile) => {
@@ -947,7 +947,7 @@ export default function App() {
                         ? 'bg-blue-600 text-white border-blue-600 shadow-md' 
                         : 'text-gray-400 bg-white border-gray-200 hover:border-blue-400 hover:text-blue-500 hover:bg-blue-50'
                     }`}
-                    title="Toggle QR Code"
+                    title="Show QR code"
                   >
                     <QrCode size={13} />
                   </button>
@@ -1007,7 +1007,7 @@ export default function App() {
                   {tab === 'all' ? (
                     'All'
                   ) : tab === 'text' ? (
-                    <><span className="sm:hidden">Text</span><span className="hidden sm:inline">Text Clips</span> ({clips.length})</>
+                    `Text (${clips.length})`
                   ) : tab === 'files' ? (
                     `Files (${files.length})`
                   ) : (
@@ -1034,7 +1034,7 @@ export default function App() {
             <button
               onClick={() => fileInputRef.current?.click()}
               className="md:hidden flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1 sm:py-2 bg-white border border-gray-300 hover:bg-gray-50 text-gray-700 rounded-lg sm:rounded-xl cursor-pointer transition-colors text-xs sm:text-sm font-medium"
-              title="Upload File"
+              title="Upload files"
             >
               <UploadCloud size={14} />
               Upload
@@ -1046,7 +1046,7 @@ export default function App() {
                 <button
                   onClick={() => setIsClearConfirmOpen(true)}
                   className="md:hidden flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1 sm:py-2 bg-white border border-red-200 hover:bg-red-50 text-red-600 rounded-lg sm:rounded-xl cursor-pointer transition-colors text-xs sm:text-sm font-medium"
-                  title="Clear All"
+                  title="Clear all"
                 >
                   <Trash2 size={14} />
                   Clear all
@@ -1055,7 +1055,7 @@ export default function App() {
                 <button
                   onClick={() => setIsClearConfirmOpen(true)}
                   className="hidden md:flex items-center gap-1.5 px-3 py-2 bg-gray-100 hover:bg-gray-200 text-red-500 rounded-xl cursor-pointer transition-colors text-sm font-medium"
-                  title="Clear All"
+                  title="Clear all"
                 >
                   <Trash2 size={14} />
                   Clear all
@@ -1118,7 +1118,7 @@ export default function App() {
                         <div className="bg-gray-50 border-b border-gray-200 px-4 py-2.5 flex items-center justify-between text-xs font-mono shrink-0">
                           <span className="flex items-center gap-1.5 font-semibold text-gray-500">
                             <AlignLeft size={11} />
-                            Text Clip
+                            Text
                           </span>
                           <div className="relative h-4 w-32 flex justify-end items-center">
                             <span className={`absolute right-0 transition-opacity duration-300 flex items-center gap-1 font-semibold text-blue-500 whitespace-nowrap ${
@@ -1154,7 +1154,7 @@ export default function App() {
                               <button
                                 onClick={(e) => requestDelete('clip', clip.id, clip.starred, e)}
                                 className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all cursor-pointer"
-                                title="Delete item"
+                                title="Delete text"
                               >
                                 <Trash2 size={13} />
                               </button>
@@ -1237,7 +1237,7 @@ export default function App() {
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   const url = `${window.location.origin}/api/files/${roomId}/${file.id}`;
-                                  copyText(url).then(ok => showToast(ok ? 'Download link copied!' : 'Cannot access clipboard'));
+                                  copyText(url).then(ok => showToast(ok ? 'Download link copied' : "Can't access clipboard"));
                                 }}
                                 className="p-1.5 text-gray-400 hover:text-blue-500 hover:bg-blue-50 rounded-lg transition-all cursor-pointer"
                                 title="Copy download link"
@@ -1306,7 +1306,7 @@ export default function App() {
                 className="pointer-events-auto bg-white w-full max-w-lg rounded-2xl shadow-2xl border border-gray-100 p-6 flex flex-col space-y-4"
               >
                 <div className="flex items-center justify-between">
-                  <h3 className="text-base font-bold text-gray-900">Add Text Clip</h3>
+                  <h3 className="text-base font-bold text-gray-900">Add Text</h3>
                   <button
                     onClick={() => setIsAddTextOpen(false)}
                     className="p-1.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors cursor-pointer"
@@ -1319,7 +1319,7 @@ export default function App() {
                   <textarea
                     value={manualText}
                     onChange={(e) => setManualText(e.target.value)}
-                    placeholder="Paste or type your text clip content here..."
+                    placeholder="Paste or type text here..."
                     className="w-full h-48 p-4 bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 text-sm leading-relaxed"
                     autoFocus
                     required
