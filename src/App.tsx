@@ -998,19 +998,21 @@ export default function App() {
                 <button
                   key={tab}
                   onClick={() => { setActiveTab(tab); refreshAll(); }}
-                  className={`px-4 py-2 text-xs font-semibold capitalize rounded-lg transition-all cursor-pointer ${
+                  className={`px-3 sm:px-4 py-2 text-xs font-semibold capitalize whitespace-nowrap rounded-lg transition-all cursor-pointer ${
                     activeTab === tab
                       ? 'bg-white text-blue-600 shadow-sm font-bold'
                       : 'text-gray-500 hover:text-gray-900'
                   }`}
                 >
-                  {tab === 'all'
-                    ? 'All'
-                    : tab === 'text'
-                      ? `Text Clips (${clips.length})`
-                      : tab === 'files'
-                        ? `Files (${files.length})`
-                        : `Favorites (${starredCount})`}
+                  {tab === 'all' ? (
+                    'All'
+                  ) : tab === 'text' ? (
+                    <><span className="sm:hidden">Text</span><span className="hidden sm:inline">Text Clips</span> ({clips.length})</>
+                  ) : tab === 'files' ? (
+                    `Files (${files.length})`
+                  ) : (
+                    <><span className="sm:hidden">Fav</span><span className="hidden sm:inline">Favorites</span> ({starredCount})</>
+                  )}
                 </button>
               ))}
             </div>
